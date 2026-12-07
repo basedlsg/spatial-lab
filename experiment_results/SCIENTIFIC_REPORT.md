@@ -8,6 +8,10 @@
 
 ---
 
+**Reproducibility status**
+
+The public repository contains this historical report and the analysis code. The original trial file is missing, and some published summary statistics are inconsistent under the recorded scoring formulas. See the [reproducibility notes](CALIBRATION_REPRODUCIBILITY.md) before citing the numerical findings.
+
 ## Abstract
 
 We investigated whether Large Language Model (LLM) reported confidence scores are well-calibrated predictors of spatial reasoning accuracy. Using a factorial experimental design with 144 trials, we examined how task complexity and prompt engineering affect calibration quality. Our findings reveal **significant overconfidence patterns** in LLMs when performing spatial reasoning tasks, with **uncertainty-aware prompting reducing calibration error by 32%** compared to standard prompts.
@@ -179,9 +183,11 @@ This experiment provides strong evidence that LLMs exhibit systematic overconfid
 
 ## Data Availability
 
-- Raw results: `calibration_20251127_103727_results.json`
-- Metrics: `calibration_20251127_103727_metrics.json`
-- Statistical analysis: `calibration_20251127_103727_analysis.json`
+The original run’s expected output files are listed below. The public Git history and releases contain no copy of these files.
+
+- Trial rows — `calibration_20251127_103727_results.json`
+- Aggregate metrics — `calibration_20251127_103727_metrics.json`
+- Statistical analysis — `calibration_20251127_103727_analysis.json`
 
 ---
 

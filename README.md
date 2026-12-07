@@ -14,7 +14,7 @@ Spatial Lab is a research framework for multi-agent robotics that combines tradi
 - **LLM Integration**: Groq (Llama), Google Gemini, and OpenAI for spatial reasoning
 - **Multi-Robot Coordination**: Fleet management with path planning
 - **Confidence Calibration**: Research tools for measuring LLM calibration
-- **Experiment Framework**: Reproducible experiments with statistical analysis
+- **Experiment Framework**: Scenario generation and statistical analysis
 - **Performance Monitoring**: Metrics collection and analysis
 
 ## Quick Start
@@ -61,7 +61,7 @@ DEFAULT_LLM_MODEL=llama-3.3-70b-versatile
 # Test API connectivity
 PYTHONPATH=. python scripts/test_llm_apis.py
 
-# Run calibration experiment (~5 minutes, 144 trials)
+# Collect a new calibration run with Groq (144 planned trials)
 PYTHONPATH=. python scripts/calibration_experiment.py
 
 # Results saved to experiment_results/
@@ -180,21 +180,9 @@ spatial-lab/
 
 ### Calibration Experiment
 
-Measures LLM confidence calibration in spatial reasoning tasks:
+The study measured how confidence tracked correctness in simulated spatial tasks. It planned 144 trials across four complexity levels, three prompt conditions, and three distance bands, with four repeats per combination.
 
-```bash
-PYTHONPATH=. python scripts/calibration_experiment.py
-```
-
-**Design:** 4 complexity levels × 3 prompt conditions × 3 distances × 4 reps = 144 trials
-
-**Key Findings (v0.1.0):**
-- LLMs show significant overconfidence (ECE=0.209)
-- Simple tasks: good calibration (50% accuracy, 47% confidence)
-- Complex tasks: poor calibration (8% accuracy, 32% confidence)
-- Uncertainty-aware prompts reduce calibration error by 32%
-
-See `experiment_results/SCIENTIFIC_REPORT.md` for full analysis.
+The [November 2025 report](experiment_results/SCIENTIFIC_REPORT.md) describes a single Groq-hosted Llama model. Its original trial records are missing from the public repository, and some summary statistics are inconsistent with the checked-in scoring code. The [reproducibility notes](experiment_results/CALIBRATION_REPRODUCIBILITY.md) explain the mismatch and give an offline replay command for saved trials.
 
 ### Custom Experiments
 
@@ -256,7 +244,9 @@ This is a research prototype. See [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md) for
 
 ## Research Output
 
-### Calibration Study Results
+### Reported Calibration Study Results
+
+These are historical values from the report. Replay from the original trial data is pending.
 
 | Metric | Value |
 |--------|-------|
@@ -264,10 +254,6 @@ This is a research prototype. See [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md) for
 | Brier Score | 0.202 |
 | Overconfidence Rate | 20.1% |
 | Mean Accuracy | 17.4% |
-
-**Statistical Significance:**
-- Calibration error > 0: p < 0.0001, Cohen's d = 1.04
-- Complexity effect: F(3,140) = 15.73, p < 0.0001, η² = 0.252
 
 ## Citation
 
@@ -282,7 +268,7 @@ This is a research prototype. See [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md) for
 
 ## License
 
-MIT License - See [LICENSE](LICENSE) for details.
+Distributed under the [MIT License](LICENSE).
 
 ---
 

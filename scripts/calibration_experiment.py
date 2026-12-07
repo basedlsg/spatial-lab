@@ -9,6 +9,7 @@ Hypothesis: LLMs exhibit overconfidence - reporting high confidence even
 when spatial accuracy is low, especially for obstacle avoidance tasks.
 """
 
+import argparse
 import asyncio
 import json
 import logging
@@ -24,7 +25,6 @@ import numpy as np
 from scipy import stats
 
 sys.path.insert(0, '.')
-load_dotenv()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -124,6 +124,7 @@ class CalibrationExperiment:
     """LLM Confidence Calibration Experiment"""
 
     def __init__(self):
+        load_dotenv()
         self.api_key = os.getenv("GROQ_API_KEY")
         if not self.api_key:
             raise ValueError("GROQ_API_KEY not set")
@@ -436,35 +437,39 @@ class CalibrationExperiment:
             await asyncio.sleep(0.25)  # Rate limiting
 
         # Calculate metrics
-        metrics = self._calculate_calibration_metrics()
-        analysis = self._statistical_analysis()
+        metrics = self._calculate_calibration_metrics(self.results)
+        analysis = self._statistical_analysis(self.results)
 
         # Save results
         self._save_results(metrics, analysis)
 
         return {"metrics": metrics, "analysis": analysis}
 
-    def _calculate_calibration_metrics(self) -> Dict[str, CalibrationMetrics]:
+    @classmethod
+    def _calculate_calibration_metrics(
+        cls, results: List[CalibrationTrial]
+    ) -> Dict[str, CalibrationMetrics]:
         """Calculate calibration metrics for each condition"""
 
         metrics = {}
 
         # Overall metrics
-        metrics["overall"] = self._compute_metrics(self.results)
+        metrics["overall"] = cls._compute_metrics(results)
 
         # By complexity
         for complexity in COMPLEXITY_LEVELS:
-            trials = [r for r in self.results if r.complexity == complexity]
-            metrics[f"complexity_{complexity}"] = self._compute_metrics(trials)
+            trials = [r for r in results if r.complexity == complexity]
+            metrics[f"complexity_{complexity}"] = cls._compute_metrics(trials)
 
         # By prompt condition
         for prompt in PROMPT_CONDITIONS:
-            trials = [r for r in self.results if r.prompt_condition == prompt]
-            metrics[f"prompt_{prompt}"] = self._compute_metrics(trials)
+            trials = [r for r in results if r.prompt_condition == prompt]
+            metrics[f"prompt_{prompt}"] = cls._compute_metrics(trials)
 
         return metrics
 
-    def _compute_metrics(self, trials: List[CalibrationTrial]) -> CalibrationMetrics:
+    @staticmethod
+    def _compute_metrics(trials: List[CalibrationTrial]) -> CalibrationMetrics:
         """Compute calibration metrics for a set of trials"""
 
         if not trials:
@@ -509,14 +514,15 @@ class CalibrationExperiment:
             n_trials=len(trials)
         )
 
-    def _statistical_analysis(self) -> Dict:
+    @staticmethod
+    def _statistical_analysis(results: List[CalibrationTrial]) -> Dict:
         """Perform statistical tests"""
 
         analysis = {}
 
         # Test 1: Is calibration error significantly > 0?
         calibration_errors = [abs(t.confidence - (1.0 if t.spatial_accuracy else 0.0))
-                             for t in self.results]
+                             for t in results]
         t_stat, p_val = stats.ttest_1samp(calibration_errors, 0)
         cohens_d = np.mean(calibration_errors) / np.std(calibration_errors) if np.std(calibration_errors) > 0 else 0
 
@@ -526,13 +532,13 @@ class CalibrationExperiment:
             "p_value": round(p_val, 6),
             "cohens_d": round(cohens_d, 3),
             "mean_error": round(np.mean(calibration_errors), 3),
-            "significant": p_val < 0.05
+            "significant": bool(p_val < 0.05)
         }
 
         # Test 2: ANOVA across complexity levels
         complexity_groups = {
             level: [abs(t.confidence - (1.0 if t.spatial_accuracy else 0.0))
-                   for t in self.results if t.complexity == level]
+                   for t in results if t.complexity == level]
             for level in COMPLEXITY_LEVELS
         }
 
@@ -550,14 +556,14 @@ class CalibrationExperiment:
             "f_statistic": round(f_stat, 3),
             "p_value": round(p_val, 6),
             "eta_squared": round(eta_squared, 3),
-            "significant": p_val < 0.05,
+            "significant": bool(p_val < 0.05),
             "group_means": {k: round(np.mean(v), 3) for k, v in complexity_groups.items()}
         }
 
         # Test 3: Prompt condition comparison
         prompt_groups = {
             prompt: [abs(t.confidence - (1.0 if t.spatial_accuracy else 0.0))
-                    for t in self.results if t.prompt_condition == prompt]
+                    for t in results if t.prompt_condition == prompt]
             for prompt in PROMPT_CONDITIONS
         }
 
@@ -567,13 +573,13 @@ class CalibrationExperiment:
             "test": "one-way ANOVA",
             "f_statistic": round(f_stat, 3),
             "p_value": round(p_val, 6),
-            "significant": p_val < 0.05,
+            "significant": bool(p_val < 0.05),
             "group_means": {k: round(np.mean(v), 3) for k, v in prompt_groups.items()}
         }
 
         # Test 4: Confidence-accuracy correlation by complexity
         for level in COMPLEXITY_LEVELS:
-            trials = [t for t in self.results if t.complexity == level]
+            trials = [t for t in results if t.complexity == level]
             confs = [t.confidence for t in trials]
             accs = [1.0 if t.spatial_accuracy else 0.0 for t in trials]
 
@@ -707,6 +713,44 @@ class CalibrationExperiment:
 # MAIN
 # ============================================================================
 
+def replay_calibration(results_file: Path) -> Dict[str, Any]:
+    rows = json.loads(results_file.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Expected a nonempty JSON array of calibration trials")
+
+    trials = []
+    for row in rows:
+        trial = CalibrationTrial(**row)
+        if isinstance(trial.spatial_accuracy, str):
+            # Older exports used default=str for NumPy boolean scalars.
+            if trial.spatial_accuracy not in {"True", "False"}:
+                raise ValueError(f"Trial {trial.trial_id} has invalid spatial_accuracy")
+            trial.spatial_accuracy = trial.spatial_accuracy == "True"
+        if not isinstance(trial.spatial_accuracy, bool):
+            raise ValueError(f"Trial {trial.trial_id} has invalid spatial_accuracy")
+        if not 0 <= trial.confidence <= 1:
+            raise ValueError(f"Trial {trial.trial_id} has confidence outside [0, 1]")
+        trials.append(trial)
+
+    complexities = {trial.complexity for trial in trials}
+    prompts = {trial.prompt_condition for trial in trials}
+    if complexities != set(COMPLEXITY_LEVELS) or prompts != set(PROMPT_CONDITIONS):
+        raise ValueError("Replay requires trials from every complexity and prompt condition")
+
+    metrics = CalibrationExperiment._calculate_calibration_metrics(trials)
+    analysis = CalibrationExperiment._statistical_analysis(trials)
+    for test in analysis.values():
+        for name, value in test.items():
+            if isinstance(value, float) and not np.isfinite(value):
+                test[name] = None
+
+    return {
+        "failed_trials": sum(trial.action == "error" for trial in trials),
+        "metrics": {group: asdict(values) for group, values in metrics.items()},
+        "analysis": analysis,
+    }
+
+
 async def main():
     print("\n" + "="*70)
     print("SPATIAL LAB - LLM CONFIDENCE CALIBRATION EXPERIMENT")
@@ -725,4 +769,17 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description="Run or replay a calibration experiment")
+    parser.add_argument(
+        "--replay", type=Path, metavar="RESULTS_JSON",
+        help="Recompute results offline from saved trial rows",
+    )
+    args = parser.parse_args()
+    if args.replay is None:
+        asyncio.run(main())
+    else:
+        try:
+            replayed = replay_calibration(args.replay)
+        except (OSError, TypeError, ValueError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(replayed, indent=2))
