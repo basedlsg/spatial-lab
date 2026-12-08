@@ -184,6 +184,14 @@ The study measured how confidence tracked correctness in simulated spatial tasks
 
 The [November 2025 report](experiment_results/SCIENTIFIC_REPORT.md) describes a single Groq-hosted Llama model. Its original trial records are missing from the public repository, and some summary statistics are inconsistent with the checked-in scoring code. The [reproducibility notes](experiment_results/CALIBRATION_REPRODUCIBILITY.md) explain the mismatch and give an offline replay command for saved trials.
 
+### Replay V3 route selection offline
+
+```bash
+python3 scripts/plan_selection_experiment_v3.py --replay
+```
+
+This recomputes the V3 summary from checked-in synthetic responses without API keys or package installation. See the [offline replay guide](experiment_results/v3_offline/README.md) for the fixture, expected output and saved-run format.
+
 ### Custom Experiments
 
 ```bash

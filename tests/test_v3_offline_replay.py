@@ -1,0 +1,118 @@
+"""Regression checks for the V3 replay path, using only the standard library."""
+
+import asyncio
+from contextlib import chdir, redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+from scripts.plan_selection_experiment_v3 import (
+    DEFAULT_REPLAY,
+    ExperimentConfigV3,
+    PlanSelectionExperimentV3,
+    _create_randomized_scenario,
+    replay_run,
+)
+from spatial_lab.planning.execution_sim_v2 import ExecutionSimulatorV2
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class OfflineV3Tests(unittest.TestCase):
+    def test_clean_python_replays_fixture_without_provider_libraries(self):
+        script = ROOT / "scripts/plan_selection_experiment_v3.py"
+        runner = """
+import runpy, sys
+
+def deny_network(event, args):
+    if event in {'socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname'}:
+        raise RuntimeError('Network disabled for offline replay')
+
+sys.addaudithook(deny_network)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            output = subprocess.check_output(
+                [sys.executable, "-I", "-S", "-B", "-c", runner, str(script), "--replay"],
+                cwd=directory, env={}, text=True,
+            )
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertEqual(output, DEFAULT_REPLAY.with_name("expected_summary.json").read_text())
+
+    def test_fixture_layouts_and_deterministic_execution(self):
+        fixture = json.loads(DEFAULT_REPLAY.read_text())
+        experiment = PlanSelectionExperimentV3(ExperimentConfigV3())
+        simulator = ExecutionSimulatorV2()
+        for saved in fixture["scenarios"]:
+            layout = _create_randomized_scenario(saved["complexity"], seed=saved["seed"])
+            scenario = experiment.plan_generator.generate_plans(
+                start=layout["start"], goal=layout["goal"], obstacles=layout["obstacles"],
+                warehouse_dims=layout["warehouse_dims"], scenario_id=saved["scenario_id"],
+            )
+            snapshot = experiment._snapshot_scenario(
+                scenario, saved["scenario_num"], saved["complexity"], saved["repetition"], saved["seed"],
+            )
+            self.assertEqual(json.loads(json.dumps(snapshot)), {
+                key: value for key, value in saved.items() if key != "fixture_execution"
+            })
+            for label, expected in saved.get("fixture_execution", {}).items():
+                result, _ = simulator.execute_scenario(scenario, label, deterministic=True)
+                self.assertEqual(result.collision_occurred, expected["collision_occurred"])
+                self.assertEqual(result.reached_goal, expected["reached_goal"])
+
+    def test_replay_recomputes_scores_and_rejects_missing_records(self):
+        fixture = json.loads(DEFAULT_REPLAY.read_text())
+        fixture["analysis"] = {"overall_alignment": 0}
+        for trial in fixture["trials"]:
+            trial.update(aligned=False, regret=999, confidence=0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.json"
+            path.write_text(json.dumps(fixture))
+            self.assertEqual(replay_run(path), replay_run(DEFAULT_REPLAY))
+            fixture["api_failures"].pop()
+            path.write_text(json.dumps(fixture))
+            with self.assertRaisesRegex(ValueError, "missing 1 trial records"):
+                replay_run(path)
+
+    def test_live_runner_saves_replayable_records_with_a_stub_client(self):
+        class FakeClient:
+            def __init__(self, config):
+                self.prompts = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def spatial_reasoning_completion(self, prompt, system_prompt):
+                self.prompts.append((system_prompt, prompt))
+                return '{"chosen_plan": "A", "confidence": 0.7}'
+
+        provider = types.ModuleType("spatial_lab.llm")
+        provider.GeminiAPIConfig = dict
+        provider.GeminiAPIClient = FakeClient
+        experiment = PlanSelectionExperimentV3(ExperimentConfigV3(
+            complexity_levels=("simple",), repetitions=1, rate_limit_delay=0,
+        ))
+        with tempfile.TemporaryDirectory() as directory, chdir(directory), \
+                patch.dict(sys.modules, {"spatial_lab.llm": provider}), \
+                patch.dict("os.environ", {"GEMINI_API_KEY": "stub"}), redirect_stdout(io.StringIO()):
+            live = asyncio.run(experiment.run())
+            saved, = Path("experiment_results").glob("*_results.json")
+            self.assertEqual(len(live["scenarios"]), 1)
+            self.assertEqual(len(live["trials"]), 3)
+            self.assertTrue(all(t["raw_response"] and t["prompt"]["system"] for t in live["trials"]))
+            self.assertEqual(live["analysis"], replay_run(saved)["analysis"])
+
+
+if __name__ == "__main__":
+    unittest.main()

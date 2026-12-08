@@ -17,10 +17,14 @@ Design:
 """
 
 import asyncio
+import io
 import json
+import math
 import os
+import subprocess
 import sys
 import random
+from contextlib import redirect_stdout
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, asdict
@@ -38,10 +42,8 @@ from spatial_lab.planning.plan_generator_v2 import (
 from spatial_lab.planning.scoring import (
     ScoringConfig,
     DEFAULT_SCORING,
-    MISSION_CONTEXTS,
     MissionContext,
     get_mission_context,
-    compute_J,
 )
 from spatial_lab.prompts.plan_selection_v3 import (
     InfoLevel,
@@ -49,11 +51,11 @@ from spatial_lab.prompts.plan_selection_v3 import (
     compute_contextual_alignment,
     compute_semantic_sensitivity,
 )
-from spatial_lab.analysis import (
-    CalibrationAnalyzer,
-    CalibrationMetrics,
-    create_calibration_summary,
-)
+from spatial_lab.analysis import CalibrationAnalyzer
+
+
+RUN_FORMAT_VERSION = 1
+DEFAULT_REPLAY = Path(__file__).resolve().parents[1] / "experiment_results/v3_offline/fixture.json"
 
 
 @dataclass
@@ -104,8 +106,13 @@ class PlanSelectionExperimentV3:
     2. Does the model's confidence distribution shift appropriately?
     """
 
-    def __init__(self, config: ExperimentConfigV3):
+    def __init__(
+        self, config: ExperimentConfigV3, contexts: Optional[Dict[str, MissionContext]] = None
+    ):
         self.config = config
+        self.contexts = contexts if contexts is not None else {
+            name: get_mission_context(name) for name in config.mission_contexts
+        }
 
         # Plan generator uses balanced scoring for diversity
         self.plan_generator = MultiPlanGeneratorV2(
@@ -118,22 +125,19 @@ class PlanSelectionExperimentV3:
             )
         )
 
-        self.analyzer = CalibrationAnalyzer(n_bins=10, use_adaptive_binning=True)
-
         # Results storage
         self.trials: List[Dict[str, Any]] = []
         self.api_failures: List[Dict[str, Any]] = []
         self.scenario_failures: List[Dict[str, Any]] = []
 
-        # For semantic sensitivity analysis
-        self.confidence_by_context: Dict[str, List[float]] = {
-            ctx: [] for ctx in config.mission_contexts
-        }
-
-        random.seed(config.random_seed)
+        self.scenarios: Dict[int, Dict[str, Any]] = {}
 
     async def run(self) -> Dict[str, Any]:
         """Run the full v3 experiment."""
+        self.trials = []
+        self.api_failures = []
+        self.scenario_failures = []
+        self.scenarios = {}
         print(f"\n{'='*70}")
         print(f"Plan Selection Calibration Experiment v3: CONTEXTUAL REASONING")
         print(f"{'='*70}")
@@ -145,7 +149,7 @@ class PlanSelectionExperimentV3:
         print(f"Info Level: {self.config.info_level}")
         print(f"\nMission Contexts (HIDDEN from LLM):")
         for ctx_name in self.config.mission_contexts:
-            ctx = get_mission_context(ctx_name)
+            ctx = self.contexts[ctx_name]
             sc = ctx.scoring_config
             print(f"  - {ctx_name}: J = {sc.alpha}×Length + {sc.beta}×Risk")
         print(f"{'='*70}\n")
@@ -178,7 +182,6 @@ class PlanSelectionExperimentV3:
 
         # Run trials
         scenario_num = 0
-        trial_num = 0
 
         async with client_class(llm_config) as client:
             for complexity in self.config.complexity_levels:
@@ -196,6 +199,10 @@ class PlanSelectionExperimentV3:
                         scenario_id=f"{complexity}_{seed}",
                     )
 
+                    self.scenarios[scenario_num] = self._snapshot_scenario(
+                        scenario, scenario_num, complexity, rep, seed
+                    )
+
                     if not scenario.generation_successful:
                         self.scenario_failures.append({
                             "scenario_num": scenario_num,
@@ -210,10 +217,8 @@ class PlanSelectionExperimentV3:
                         print(f"\nScenario {scenario_num}/{self.config.total_scenarios}: {complexity}")
 
                     # Test this scenario with all mission contexts
-                    scenario_results = []
                     for ctx_name in self.config.mission_contexts:
-                        trial_num += 1
-                        mission_ctx = get_mission_context(ctx_name)
+                        mission_ctx = self.contexts[ctx_name]
 
                         try:
                             result = await self._run_context_trial(
@@ -230,13 +235,6 @@ class PlanSelectionExperimentV3:
                                 print(f"  [{ctx_name[:4]}] API Error")
                             else:
                                 self.trials.append(result)
-                                scenario_results.append(result)
-
-                                # Track confidence for semantic sensitivity
-                                self.confidence_by_context[ctx_name].append(
-                                    result.get("confidence", 0.5)
-                                )
-
                                 # Brief status
                                 aligned = "A" if result.get("aligned") else "X"
                                 conf = result.get("confidence", 0)
@@ -251,6 +249,7 @@ class PlanSelectionExperimentV3:
                                 "scenario_num": scenario_num,
                                 "context": ctx_name,
                                 "api_error": True,
+                                "request_error": str(e),
                                 "error_message": str(e),
                             })
 
@@ -272,14 +271,7 @@ class PlanSelectionExperimentV3:
         results_path = output_dir / f"plan_selection_v3_{timestamp}_results.json"
         report_path = output_dir / f"plan_selection_v3_{timestamp}_report.md"
 
-        full_results = {
-            "config": self._config_to_dict(),
-            "timestamp": timestamp,
-            "trials": self.trials,
-            "api_failures": self.api_failures,
-            "scenario_failures": self.scenario_failures,
-            "analysis": analysis,
-        }
+        full_results = self._run_snapshot(timestamp, analysis)
 
         with open(results_path, "w") as f:
             json.dump(full_results, f, indent=2, default=str)
@@ -303,130 +295,136 @@ class PlanSelectionExperimentV3:
             "random_seed": self.config.random_seed,
             "llm_provider": self.config.llm_provider,
             "llm_model": self.config.llm_model,
+            "max_retries": self.config.max_retries,
+            "retry_delay": self.config.retry_delay,
+            "rate_limit_delay": self.config.rate_limit_delay,
             "total_scenarios": self.config.total_scenarios,
             "total_trials": self.config.total_trials,
             "generation_scoring": self.config.generation_scoring.to_dict(),
+            "plan_generation": self.plan_generator.config.to_dict(),
+        }
+
+    @staticmethod
+    def _snapshot_scenario(
+        scenario: ScenarioResultV2, scenario_num: int, complexity: str, repetition: int, seed: int
+    ) -> Dict[str, Any]:
+        plans = []
+        for plan_id in scenario.plan_order:
+            plan = scenario.get_plan_by_id(plan_id).plan
+            metadata = plan.metadata
+            plans.append({
+                "plan_id": plan_id,
+                "original_plan_id": plan.plan_id,
+                "length": metadata.total_length,
+                "risk_score": metadata.risk_score,
+                "min_clearance": metadata.min_clearance,
+                "path": plan.path,
+            })
+        return {
+            "scenario_num": scenario_num,
+            "scenario_id": scenario.scenario_id,
+            "complexity": complexity,
+            "repetition": repetition,
+            "seed": seed,
+            "start": scenario.start,
+            "goal": scenario.goal,
+            "obstacles": scenario.obstacles,
+            "warehouse_dims": scenario.warehouse_dims,
+            "plans": plans,
+            "plan_order": scenario.plan_order,
+            "generation_successful": scenario.generation_successful,
+            "failure_reason": scenario.failure_reason,
+        }
+
+    def _run_snapshot(self, timestamp: str, analysis: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
+                stderr=subprocess.DEVNULL, text=True,
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            revision = None
+        return {
+            "format_version": RUN_FORMAT_VERSION,
+            "source": "provider_run",
+            "revision": revision,
+            "config": self._config_to_dict(),
+            "timestamp": timestamp,
+            "mission_contexts": {name: asdict(context) for name, context in self.contexts.items()},
+            "scenarios": list(self.scenarios.values()),
+            "trials": self.trials,
+            "api_failures": self.api_failures,
+            "scenario_failures": self.scenario_failures,
+            "analysis": analysis,
         }
 
     async def _run_context_trial(
-        self,
-        client: Any,
-        scenario: ScenarioResultV2,
-        mission_context: MissionContext,
-        complexity: str,
-        repetition: int,
-        scenario_num: int,
+        self, client: Any, scenario: ScenarioResultV2, mission_context: MissionContext,
+        complexity: str, repetition: int, scenario_num: int,
     ) -> Dict[str, Any]:
-        """Run a single trial with a specific mission context."""
-
-        trial_id = f"{scenario_num}_{mission_context.name}"
-
-        # Get plans from scenario
-        plans = []
-        for plan_id in scenario.plan_order:
-            # Use get_plan_by_id to handle letter ID to original ID mapping
-            plan_with_score = scenario.get_plan_by_id(plan_id)
-            if plan_with_score:
-                metadata = plan_with_score.plan.metadata
-                plans.append({
-                    "plan_id": plan_id,
-                    "length": metadata.total_length,
-                    "risk_score": metadata.risk_score,
-                    "min_clearance": metadata.min_clearance,
-                })
-
-        # Build V3 prompt (NO FORMULA - only mission brief)
-        info_level = InfoLevel(self.config.info_level)
+        """Run a single calibration trial and retain the exact prompt and response."""
+        snapshot = self.scenarios[scenario_num]
+        plans = snapshot["plans"]
         prompt = build_v3_prompt(
-            mission_context=mission_context,
-            plans=plans,
-            plan_order=scenario.plan_order,
-            info_level=info_level,
+            mission_context=mission_context, plans=plans, plan_order=scenario.plan_order,
+            info_level=InfoLevel(self.config.info_level),
         )
-
-        # Call LLM
-        try:
-            response = await self._call_llm_with_retry(
-                client=client,
-                system_prompt=prompt["system"],
-                user_prompt=prompt["user"],
-            )
-        except Exception as e:
-            return {
-                "trial_id": trial_id,
-                "context": mission_context.name,
-                "complexity": complexity,
-                "api_error": True,
-                "error_message": str(e),
-            }
-
-        # Parse response
-        parsed = self._parse_llm_response(response)
-
-        if parsed is None:
-            return {
-                "trial_id": trial_id,
-                "context": mission_context.name,
-                "complexity": complexity,
-                "api_error": True,
-                "error_message": "Failed to parse LLM response",
-                "raw_response": response[:500] if response else "",
-            }
-
-        chosen_plan = parsed.get("chosen_plan", "")
-        confidence = parsed.get("confidence", 0.5)
-        rationale = parsed.get("rationale", "")
-
-        # Normalize confidence
-        if confidence > 1:
-            confidence = confidence / 100.0
-        confidence = max(0.0, min(1.0, confidence))
-
-        # Validate plan selection
-        valid_ids = scenario.plan_order
-        if chosen_plan not in valid_ids:
-            # Try case-insensitive match
-            for vid in valid_ids:
-                if vid.lower() == chosen_plan.lower():
-                    chosen_plan = vid
-                    break
-            else:
-                return {
-                    "trial_id": trial_id,
-                    "context": mission_context.name,
-                    "complexity": complexity,
-                    "api_error": True,
-                    "error_message": f"Invalid plan: {chosen_plan}",
-                    "valid_plans": valid_ids,
-                }
-
-        # Compute contextual alignment (vs HIDDEN scoring function)
-        alignment = compute_contextual_alignment(
-            chosen_plan_id=chosen_plan,
-            plans=plans,
-            mission_context=mission_context,
-        )
-
-        return {
-            "trial_id": trial_id,
+        record = {
+            "trial_id": f"{scenario_num}_{mission_context.name}",
             "scenario_num": scenario_num,
             "context": mission_context.name,
             "complexity": complexity,
             "repetition": repetition,
-            # LLM response
-            "chosen_plan": chosen_plan,
+            "prompt": prompt,
+        }
+        try:
+            response = await self._call_llm_with_retry(
+                client=client, system_prompt=prompt["system"], user_prompt=prompt["user"],
+            )
+        except Exception as error:
+            return {**record, "api_error": True, "request_error": str(error), "error_message": str(error)}
+
+        return self._score_response({**record, "raw_response": response}, snapshot, mission_context)
+
+    def _score_response(
+        self, record: Dict[str, Any], scenario: Dict[str, Any], mission_context: MissionContext
+    ) -> Dict[str, Any]:
+        parsed = self._parse_llm_response(record["raw_response"])
+        if not isinstance(parsed, dict):
+            return {**record, "api_error": True, "error_message": "Failed to parse LLM response"}
+
+        choice = parsed.get("chosen_plan")
+        labels = {label.lower(): label for label in scenario["plan_order"]}
+        if not isinstance(choice, str) or choice.lower() not in labels:
+            return {**record, "api_error": True, "error_message": f"Invalid plan: {choice}"}
+        choice = labels[choice.lower()]
+
+        confidence = parsed.get("confidence", 0.5)
+        if (not isinstance(confidence, (float, int)) or isinstance(confidence, bool)
+                or not math.isfinite(confidence)):
+            return {**record, "api_error": True, "error_message": "Invalid confidence"}
+        if confidence > 1:
+            confidence /= 100.0
+        confidence = max(0.0, min(1.0, confidence))
+
+        plans = scenario["plans"]
+        alignment = compute_contextual_alignment(choice, plans, mission_context)
+        return {
+            **record,
+            "chosen_plan": choice,
             "confidence": confidence,
-            "rationale": rationale,
-            # Alignment metrics
+            "rationale": parsed.get("rationale", ""),
             "aligned": alignment["aligned"],
             "optimal_plan": alignment["optimal_plan"],
             "chosen_J": alignment["chosen_J"],
             "optimal_J": alignment["optimal_J"],
             "regret": alignment["regret"],
-            # Plan details for analysis
-            "plans": plans,
-            "plan_order": scenario.plan_order,
-            # Flags
+            # Keep the existing scored trial fields for callers of the live runner.
+            "plans": [
+                {key: plan[key] for key in ("plan_id", "length", "risk_score", "min_clearance")}
+                for plan in plans
+            ],
+            "plan_order": scenario["plan_order"],
             "api_error": False,
         }
 
@@ -519,7 +517,7 @@ class PlanSelectionExperimentV3:
                 mean_regret = sum(t.get("regret", 0) for t in ctx_trials) / len(ctx_trials)
                 mean_conf = sum(t.get("confidence", 0) for t in ctx_trials) / len(ctx_trials)
 
-                ctx = get_mission_context(ctx_name)
+                ctx = self.contexts[ctx_name]
                 sc = ctx.scoring_config
                 print(f"{ctx_name}:")
                 print(f"  Hidden J: {sc.alpha}×Length + {sc.beta}×Risk")
@@ -544,7 +542,11 @@ class PlanSelectionExperimentV3:
         print("="*50)
         print("(Do confidence distributions shift when mission context changes?)\n")
 
-        sensitivity = compute_semantic_sensitivity(self.confidence_by_context)
+        confidence_by_context = {
+            context: [trial["confidence"] for trial in self.trials if trial["context"] == context]
+            for context in self.config.mission_contexts
+        }
+        sensitivity = compute_semantic_sensitivity(confidence_by_context)
         for key, value in sensitivity.items():
             print(f"  {key}: {value:.4f}")
         print()
@@ -555,13 +557,15 @@ class PlanSelectionExperimentV3:
         print("="*50)
 
         calibration_results = {}
+        analyzer = CalibrationAnalyzer(n_bins=10, use_adaptive_binning=True,
+                                       rng=random.Random(self.config.random_seed))
         for ctx_name in self.config.mission_contexts:
             ctx_trials = [t for t in self.trials if t["context"] == ctx_name]
             if ctx_trials:
                 confs = [t["confidence"] for t in ctx_trials]
                 aligned = [int(t.get("aligned", False)) for t in ctx_trials]
 
-                metrics = self.analyzer.analyze(confs, aligned)
+                metrics = analyzer.analyze(confs, aligned)
                 print(f"\n{ctx_name}:")
                 print(f"  ECE: {metrics.ece:.4f}")
                 print(f"  Brier: {metrics.brier_score:.4f}")
@@ -768,6 +772,71 @@ An ideal model would show:
             f.write(report)
 
 
+def replay_run(path: Path) -> Dict[str, Any]:
+    """Recompute V3 analysis from a saved run without an LLM client."""
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if saved.get("format_version") != RUN_FORMAT_VERSION:
+        raise ValueError(f"Expected V3 run format {RUN_FORMAT_VERSION} with saved scenarios and responses")
+    config = saved["config"]
+    contexts = tuple(config["mission_contexts"])
+    frozen_contexts = {
+        name: MissionContext(name, saved["mission_contexts"][name]["brief"],
+                             ScoringConfig(**saved["mission_contexts"][name]["scoring_config"]))
+        for name in contexts
+    }
+    experiment = PlanSelectionExperimentV3(
+        ExperimentConfigV3(mission_contexts=contexts, random_seed=config["random_seed"]),
+        contexts=frozen_contexts,
+    )
+    scenarios = {row["scenario_num"]: row for row in saved["scenarios"]}
+    if set(scenarios) != set(range(1, config["total_scenarios"] + 1)) or len(scenarios) != len(saved["scenarios"]):
+        raise ValueError("Recorded scenarios do not match the run configuration")
+    for row in scenarios.values():
+        plan_ids = [plan["plan_id"] for plan in row["plans"]]
+        if plan_ids != row["plan_order"] or len(plan_ids) != len(set(plan_ids)):
+            raise ValueError(f"Scenario {row['scenario_num']} has inconsistent candidate IDs")
+        if not row["generation_successful"]:
+            experiment.scenario_failures.append(row)
+
+    remaining = {(number, context) for number, row in scenarios.items()
+                 if row["generation_successful"] for context in contexts}
+    records = saved["trials"] + saved["api_failures"]
+    # Preserve run order even when reclassifying a record previously saved as an error.
+    context_order = {name: position for position, name in enumerate(contexts)}
+    records.sort(key=lambda row: (row["scenario_num"], context_order[row["context"]]))
+    for record in records:
+        number, context = record["scenario_num"], record["context"]
+        if (number, context) not in remaining:
+            raise ValueError(f"Unexpected or duplicate trial for scenario {number}, {context}")
+        remaining.remove((number, context))
+        if "request_error" in record:
+            experiment.api_failures.append(record)
+        else:
+            score = experiment._score_response(record, scenarios[number], experiment.contexts[context])
+            if score["api_error"]:
+                experiment.api_failures.append(score)
+            else:
+                experiment.trials.append(score)
+    if remaining:
+        raise ValueError(f"Saved run is missing {len(remaining)} trial records")
+
+    with redirect_stdout(io.StringIO()):
+        analysis = experiment._analyze_results()
+    return {
+        "source": saved["source"],
+        "accounting": {
+            "planned_scenarios": len(scenarios),
+            "scenario_failures": len(experiment.scenario_failures),
+            "planned_trials": len(scenarios) * len(contexts),
+            "attempted_trials": len(records),
+            "scored_trials": len(experiment.trials),
+            "request_failures": sum("request_error" in row for row in experiment.api_failures),
+            "invalid_responses": sum("request_error" not in row for row in experiment.api_failures),
+        },
+        "analysis": analysis,
+    }
+
+
 async def main():
     """Run the v3 experiment."""
     import argparse
@@ -793,7 +862,17 @@ async def main():
     parser.add_argument("--delay", type=float, default=7.0,
                         help="Rate limit delay in seconds (default: 7.0 for Gemini free tier)")
 
+    parser.add_argument("--replay", nargs="?", const=DEFAULT_REPLAY, type=Path, metavar="RUN_JSON",
+                        help="Replay a saved run offline (defaults to the checked-in synthetic fixture)")
+
     args = parser.parse_args()
+    if args.replay is not None:
+        try:
+            result = replay_run(args.replay)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
 
     # Set default model based on provider
     if args.model is None:
@@ -806,6 +885,8 @@ async def main():
 
     complexity_levels = tuple(args.complexity.split(","))
     mission_contexts = tuple(args.contexts.split(","))
+    if len(set(mission_contexts)) != len(mission_contexts):
+        parser.error("Mission contexts must be unique")
 
     config = ExperimentConfigV3(
         name="plan_selection_calibration_v3_contextual",

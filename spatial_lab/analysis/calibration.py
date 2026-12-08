@@ -9,6 +9,7 @@ and adaptive binning methods.
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Tuple
 import math
+import random
 from collections import defaultdict
 
 
@@ -237,6 +238,7 @@ class CalibrationAnalyzer:
         self,
         n_bins: int = 10,
         use_adaptive_binning: bool = True,
+        rng: Optional[random.Random] = None,
     ):
         """
         Initialize the analyzer.
@@ -244,9 +246,11 @@ class CalibrationAnalyzer:
         Args:
             n_bins: Number of bins for ECE computation.
             use_adaptive_binning: Use equal-mass binning.
+            rng: Optional random generator for reproducible bootstrap sampling.
         """
         self.n_bins = n_bins
         self.use_adaptive_binning = use_adaptive_binning
+        self._rng = rng if rng is not None else random
 
     def analyze(
         self,
@@ -369,8 +373,6 @@ class CalibrationAnalyzer:
         n_bootstrap: int = 100,
     ) -> float:
         """Estimate ECE standard error via bootstrap."""
-        import random
-
         if len(confidences) < 10:
             return 0.0
 
@@ -379,7 +381,7 @@ class CalibrationAnalyzer:
 
         for _ in range(n_bootstrap):
             # Sample with replacement
-            indices = [random.randint(0, n - 1) for _ in range(n)]
+            indices = [self._rng.randint(0, n - 1) for _ in range(n)]
             boot_conf = [confidences[i] for i in indices]
             boot_acc = [accuracies[i] for i in indices]
 

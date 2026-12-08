@@ -21,6 +21,10 @@ PYTHONPATH=. python scripts/run_experiment.py --trials 10
 
 ## Available Scripts
 
+### `plan_selection_experiment_v3.py --replay`
+
+Replay saved V3 route choices and regenerate the analysis without credentials or network access. With no filename, the command uses the checked-in synthetic run. [Offline replay guide](../experiment_results/v3_offline/README.md)
+
 ### `calibration_experiment.py`
 **Purpose:** LLM Confidence Calibration Study
 **Runtime:** ~5 minutes (144 trials)
@@ -76,7 +80,7 @@ PYTHONPATH=. python scripts/test_llm_apis.py
 
 ## Environment Variables
 
-All scripts require API keys set in `.env`:
+Live provider runs use API keys from the environment.
 
 ```bash
 GROQ_API_KEY=gsk_...          # Required for most experiments
