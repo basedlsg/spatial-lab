@@ -132,7 +132,7 @@ class PlanSelectionExperimentV3:
 
         self.scenarios: Dict[int, Dict[str, Any]] = {}
 
-    async def run(self) -> Dict[str, Any]:
+    async def run(self, provider_client=None) -> Dict[str, Any]:
         """Run the full v3 experiment."""
         self.trials = []
         self.api_failures = []
@@ -154,104 +154,51 @@ class PlanSelectionExperimentV3:
             print(f"  - {ctx_name}: J = {sc.alpha}×Length + {sc.beta}×Risk")
         print(f"{'='*70}\n")
 
-        # Initialize LLM client
-        try:
-            if self.config.llm_provider == "gemini":
-                from spatial_lab.llm import GeminiAPIConfig, GeminiAPIClient
-                api_key = os.getenv("GEMINI_API_KEY")
-                if not api_key:
-                    raise ValueError("GEMINI_API_KEY not set")
-                llm_config = GeminiAPIConfig(
-                    api_key=api_key,
-                    model=self.config.llm_model,
-                )
-                client_class = GeminiAPIClient
-            else:  # groq
-                from spatial_lab.llm import GroqAPIConfig, GroqAPIClient
-                api_key = os.getenv("GROQ_API_KEY")
-                if not api_key:
-                    raise ValueError("GROQ_API_KEY not set")
-                llm_config = GroqAPIConfig(
-                    api_key=api_key,
-                    model=self.config.llm_model,
-                )
-                client_class = GroqAPIClient
-        except Exception as e:
-            print(f"Error initializing LLM: {e}")
-            return {"error": str(e)}
+        if provider_client is None:
+            try:
+                provider_client = self._provider_client()
+            except Exception as error:
+                print(f"Error initializing LLM: {error}")
+                return {"error": str(error)}
 
-        # Run trials
-        scenario_num = 0
+        output_dir = Path("experiment_results")
+        output_dir.mkdir(exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        results_path = output_dir / f"plan_selection_v3_{timestamp}_results.json"
+        report_path = output_dir / f"plan_selection_v3_{timestamp}_report.md"
 
-        async with client_class(llm_config) as client:
-            for complexity in self.config.complexity_levels:
-                for rep in range(self.config.repetitions):
-                    scenario_num += 1
-                    seed = self.config.random_seed + scenario_num
+        self._generate_scenarios()
+        snapshot = self._run_snapshot(timestamp, {})
+        snapshot["status"] = "in_progress"
+        self._save_run(results_path, snapshot)
+        print(f"Checkpoint: {results_path}")
 
-                    # Generate scenario once
-                    scenario_params = _create_randomized_scenario(complexity, seed=seed)
-                    scenario = self.plan_generator.generate_plans(
-                        start=scenario_params["start"],
-                        goal=scenario_params["goal"],
-                        obstacles=scenario_params["obstacles"],
-                        warehouse_dims=scenario_params["warehouse_dims"],
-                        scenario_id=f"{complexity}_{seed}",
-                    )
+        async with provider_client as client:
+            for scenario in self.scenarios.values():
+                if not scenario["generation_successful"]:
+                    continue
+                number = scenario["scenario_num"]
+                if number % 10 == 0 or number == 1:
+                    print(f"\nScenario {number}/{self.config.total_scenarios}: {scenario['complexity']}")
+                for ctx_name in self.config.mission_contexts:
+                    mission_ctx = self.contexts[ctx_name]
+                    try:
+                        result = await self._run_context_trial(client, scenario, mission_ctx)
+                    except Exception as error:
+                        result = self._request_failure({"scenario_num": number, "context": ctx_name}, error)
 
-                    self.scenarios[scenario_num] = self._snapshot_scenario(
-                        scenario, scenario_num, complexity, rep, seed
-                    )
-
-                    if not scenario.generation_successful:
-                        self.scenario_failures.append({
-                            "scenario_num": scenario_num,
-                            "complexity": complexity,
-                            "repetition": rep,
-                            "failure_reason": scenario.failure_reason,
-                        })
-                        continue
-
-                    # Progress indicator
-                    if scenario_num % 10 == 0 or scenario_num == 1:
-                        print(f"\nScenario {scenario_num}/{self.config.total_scenarios}: {complexity}")
-
-                    # Test this scenario with all mission contexts
-                    for ctx_name in self.config.mission_contexts:
-                        mission_ctx = self.contexts[ctx_name]
-
-                        try:
-                            result = await self._run_context_trial(
-                                client=client,
-                                scenario=scenario,
-                                mission_context=mission_ctx,
-                                complexity=complexity,
-                                repetition=rep,
-                                scenario_num=scenario_num,
-                            )
-
-                            if result.get("api_error"):
-                                self.api_failures.append(result)
-                                print(f"  [{ctx_name[:4]}] API Error")
-                            else:
-                                self.trials.append(result)
-                                # Brief status
-                                aligned = "A" if result.get("aligned") else "X"
-                                conf = result.get("confidence", 0)
-                                chosen = result.get("chosen_plan", "?")
-                                optimal = result.get("optimal_plan", "?")
-                                if scenario_num % 10 == 0:
-                                    print(f"  [{ctx_name[:4]}] {aligned} chose={chosen} "
-                                          f"opt={optimal} conf={conf:.2f}")
-
-                        except Exception as error:
-                            self.api_failures.append(self._request_failure({
-                                "scenario_num": scenario_num,
-                                "context": ctx_name,
-                            }, error))
-
-                        # Rate limiting between context calls
-                        await asyncio.sleep(self.config.rate_limit_delay)
+                    if result.get("api_error"):
+                        self.api_failures.append(result)
+                        print(f"  [{ctx_name[:4]}] API Error")
+                    else:
+                        self.trials.append(result)
+                        if number % 10 == 0:
+                            aligned = "A" if result["aligned"] else "X"
+                            print(f"  [{ctx_name[:4]}] {aligned} chose={result['chosen_plan']} "
+                                  f"opt={result['optimal_plan']} conf={result['confidence']:.2f}")
+                    snapshot["accounting"] = self._accounting()
+                    self._save_run(results_path, snapshot)
+                    await asyncio.sleep(self.config.rate_limit_delay)
 
         # Analyze results
         print(f"\n{'='*70}")
@@ -260,28 +207,61 @@ class PlanSelectionExperimentV3:
 
         analysis = self._analyze_results()
 
-        # Save results
-        output_dir = Path("experiment_results")
-        output_dir.mkdir(exist_ok=True)
-
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        results_path = output_dir / f"plan_selection_v3_{timestamp}_results.json"
-        report_path = output_dir / f"plan_selection_v3_{timestamp}_report.md"
-
-        full_results = self._run_snapshot(timestamp, analysis)
-
-        pending_path = results_path.with_suffix(".json.tmp")
-        try:
-            with pending_path.open("w", encoding="utf-8") as f:
-                json.dump(full_results, f, indent=2, default=str)
-            pending_path.replace(results_path)
-        finally:
-            pending_path.unlink(missing_ok=True)
+        snapshot.update(status="complete", analysis=analysis)
+        self._save_run(results_path, snapshot)
         print(f"\nResults saved to: {results_path}")
 
         self._generate_report(report_path, analysis)
         print(f"Report saved to: {report_path}")
-        return full_results
+        return snapshot
+
+    def _provider_client(self):
+        if self.config.llm_provider == "gemini":
+            from spatial_lab.llm import GeminiAPIConfig, GeminiAPIClient
+            api_key = os.getenv("GEMINI_API_KEY")
+            if not api_key:
+                raise ValueError("GEMINI_API_KEY not set")
+            llm_config = GeminiAPIConfig(
+                api_key=api_key,
+                model=self.config.llm_model,
+            )
+            return GeminiAPIClient(llm_config)
+        from spatial_lab.llm import GroqAPIConfig, GroqAPIClient
+        api_key = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise ValueError("GROQ_API_KEY not set")
+        return GroqAPIClient(GroqAPIConfig(api_key=api_key, model=self.config.llm_model))
+
+    def _generate_scenarios(self) -> None:
+        for complexity in self.config.complexity_levels:
+            for repetition in range(self.config.repetitions):
+                number = len(self.scenarios) + 1
+                seed = self.config.random_seed + number
+                params = _create_randomized_scenario(complexity, seed=seed)
+                scenario = self.plan_generator.generate_plans(
+                    start=params["start"], goal=params["goal"], obstacles=params["obstacles"],
+                    warehouse_dims=params["warehouse_dims"], scenario_id=f"{complexity}_{seed}",
+                )
+                self.scenarios[number] = self._snapshot_scenario(
+                    scenario, number, complexity, repetition, seed
+                )
+                if not scenario.generation_successful:
+                    self.scenario_failures.append({
+                        "scenario_num": number,
+                        "complexity": complexity,
+                        "repetition": repetition,
+                        "failure_reason": scenario.failure_reason,
+                    })
+
+    @staticmethod
+    def _save_run(path: Path, snapshot: Dict[str, Any]) -> None:
+        pending = path.with_suffix(".json.tmp")
+        try:
+            with pending.open("w", encoding="utf-8") as file:
+                json.dump(snapshot, file, indent=2, default=str)
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
 
     def _accounting(self) -> Dict[str, int]:
         request_failures = sum("request_error" in row for row in self.api_failures)
@@ -371,22 +351,20 @@ class PlanSelectionExperimentV3:
         }
 
     async def _run_context_trial(
-        self, client: Any, scenario: ScenarioResultV2, mission_context: MissionContext,
-        complexity: str, repetition: int, scenario_num: int,
+        self, client: Any, scenario: Dict[str, Any], mission_context: MissionContext,
     ) -> Dict[str, Any]:
         """Run a single calibration trial and retain the exact prompt and response."""
-        snapshot = self.scenarios[scenario_num]
-        plans = snapshot["plans"]
+        number = scenario["scenario_num"]
         prompt = build_v3_prompt(
-            mission_context=mission_context, plans=plans, plan_order=scenario.plan_order,
+            mission_context=mission_context, plans=scenario["plans"], plan_order=scenario["plan_order"],
             info_level=InfoLevel(self.config.info_level),
         )
         record = {
-            "trial_id": f"{scenario_num}_{mission_context.name}",
-            "scenario_num": scenario_num,
+            "trial_id": f"{number}_{mission_context.name}",
+            "scenario_num": number,
             "context": mission_context.name,
-            "complexity": complexity,
-            "repetition": repetition,
+            "complexity": scenario["complexity"],
+            "repetition": scenario["repetition"],
             "prompt": prompt,
         }
         try:
@@ -396,7 +374,7 @@ class PlanSelectionExperimentV3:
         except Exception as error:
             return self._request_failure(record, error)
 
-        return self._score_response({**record, "raw_response": response}, snapshot, mission_context)
+        return self._score_response({**record, "raw_response": response}, scenario, mission_context)
 
     @staticmethod
     def _request_failure(record: Dict[str, Any], error: Exception) -> Dict[str, Any]:
@@ -473,7 +451,7 @@ class PlanSelectionExperimentV3:
                         content = candidates[0].get("content", {})
                         parts = content.get("parts", [])
                         if parts:
-                            return parts[0].get("text", "")
+                            return "".join(part.get("text", "") for part in parts if not part.get("thought"))
 
                     # Groq format
                     choices = response.get("choices", [])
@@ -738,11 +716,12 @@ A choice is aligned when its cost is within the context’s regret tolerance of 
         path.write_text(report, encoding="utf-8")
 
 
-def replay_run(path: Path) -> Dict[str, Any]:
-    """Recompute V3 analysis from a saved run without an LLM client."""
-    saved = json.loads(path.read_text(encoding="utf-8"))
+def _replay_experiment(saved: Dict[str, Any]) -> PlanSelectionExperimentV3:
     if saved.get("format_version") != RUN_FORMAT_VERSION:
         raise ValueError(f"Expected V3 run format {RUN_FORMAT_VERSION} with saved scenarios and responses")
+    status = saved.get("status", "complete")
+    if status not in {"in_progress", "complete"}:
+        raise ValueError(f"Unknown V3 run status: {status}")
     config = saved["config"]
     contexts = tuple(config["mission_contexts"])
     if not contexts or len(contexts) != len(set(contexts)):
@@ -772,12 +751,13 @@ def replay_run(path: Path) -> Dict[str, Any]:
         if not row["generation_successful"]:
             experiment.scenario_failures.append(row)
 
+    experiment.scenarios = scenarios
     remaining = {(number, context) for number, row in scenarios.items()
                  if row["generation_successful"] for context in contexts}
     records = saved["trials"] + saved["api_failures"]
     # Preserve run order even when reclassifying a record previously saved as an error.
     context_order = {name: position for position, name in enumerate(contexts)}
-    records.sort(key=lambda row: (row["scenario_num"], context_order[row["context"]]))
+    records.sort(key=lambda row: (row["scenario_num"], context_order.get(row["context"], -1)))
     for record in records:
         number, context = record["scenario_num"], record["context"]
         if (number, context) not in remaining:
@@ -791,13 +771,20 @@ def replay_run(path: Path) -> Dict[str, Any]:
                 experiment.api_failures.append(score)
             else:
                 experiment.trials.append(score)
-    if remaining:
+    if remaining and status == "complete":
         raise ValueError(f"Saved run is missing {len(remaining)} trial records")
+    return experiment
 
+
+def replay_run(path: Path) -> Dict[str, Any]:
+    """Recompute V3 analysis from a saved run without an LLM client."""
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    experiment = _replay_experiment(saved)
     with redirect_stdout(io.StringIO()):
         analysis = experiment._analyze_results()
     return {
         "source": saved["source"],
+        **({"status": "in_progress"} if saved.get("status") == "in_progress" else {}),
         "accounting": experiment._accounting(),
         "analysis": analysis,
     }
@@ -828,13 +815,33 @@ async def main():
     parser.add_argument("--delay", type=float, default=7.0,
                         help="Rate limit delay in seconds (default: 7.0 for Gemini free tier)")
 
-    parser.add_argument("--replay", nargs="?", const=DEFAULT_REPLAY, type=Path, metavar="RUN_JSON",
+    offline = parser.add_mutually_exclusive_group()
+    offline.add_argument("--replay", nargs="?", const=DEFAULT_REPLAY, type=Path, metavar="RUN_JSON",
                         help="Replay a saved run offline (defaults to the checked-in synthetic fixture)")
+
+    offline.add_argument("--baselines", action="store_true",
+                         help="Score deterministic controls on generated quantitative trials offline")
+    offline.add_argument("--compare-baselines", type=Path, metavar="RUN_JSON",
+                         help="Compare a saved quantitative run to those controls offline")
 
     args = parser.parse_args()
     if args.replay is not None:
         try:
             result = replay_run(args.replay)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
+
+    if args.compare_baselines is not None:
+        from spatial_lab.analysis.v3_baselines import compare_baselines
+
+        try:
+            saved = json.loads(args.compare_baselines.read_text(encoding="utf-8"))
+            if saved["config"]["info_level"] != "quantitative":
+                raise ValueError("Route controls require quantitative prompts")
+            experiment = _replay_experiment(saved)
+            result = compare_baselines(experiment.scenarios.values(), experiment.contexts, experiment.trials)
         except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
             parser.error(str(error))
         print(json.dumps(result, indent=2, allow_nan=False))
@@ -867,7 +874,22 @@ async def main():
     )
 
     experiment = PlanSelectionExperimentV3(config)
-    results = await experiment.run()
+    if args.baselines:
+        from spatial_lab.analysis.v3_baselines import compare_baselines
+
+        if args.info_level != "quantitative":
+            parser.error("Route controls require quantitative prompts")
+        if args.reps < 1:
+            parser.error("--reps must be at least 1")
+        with redirect_stdout(io.StringIO()):
+            experiment._generate_scenarios()
+        result = compare_baselines(experiment.scenarios.values(), experiment.contexts)
+        result.update(seed=config.random_seed, planned_layouts=config.total_scenarios,
+                      rejected_layouts=len(experiment.scenario_failures))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
+
+    await experiment.run()
 
     print("\n" + "="*70)
     print("V3 EXPERIMENT COMPLETE")

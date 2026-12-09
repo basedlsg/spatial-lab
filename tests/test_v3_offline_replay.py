@@ -146,6 +146,53 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             self.assertIn("| time_critical | 0/0 |", body)
             self.assertIn("At least two contexts with scored replies", body)
 
+    def test_interrupted_run_keeps_completed_trial_on_disk(self):
+        class InterruptedClient:
+            calls = 0
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def spatial_reasoning_completion(self, prompt, system_prompt):
+                self.calls += 1
+                if self.calls == 2:
+                    raise asyncio.CancelledError
+                return {"choices": [{"message": {"content": '{"chosen_plan": "A", "confidence": 0.7}'}}]}
+
+        experiment = PlanSelectionExperimentV3(ExperimentConfigV3(
+            complexity_levels=("simple",), repetitions=1, rate_limit_delay=0, max_retries=0,
+        ))
+        with tempfile.TemporaryDirectory() as directory, chdir(directory), redirect_stdout(io.StringIO()):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(experiment.run(provider_client=InterruptedClient()))
+            checkpoint, = Path("experiment_results").iterdir()
+            saved = json.loads(checkpoint.read_text())
+            replay = replay_run(checkpoint)
+        self.assertEqual(saved["status"], "in_progress")
+        self.assertEqual(replay["status"], "in_progress")
+        self.assertEqual(replay["accounting"], saved["accounting"])
+        self.assertEqual(replay["accounting"]["planned_trials"], 3)
+        self.assertEqual(replay["accounting"]["attempted_trials"], 1)
+        self.assertEqual(replay["accounting"]["scored_trials"], 1)
+
+    def test_baselines_use_the_same_scored_trials_as_the_model(self):
+        script = ROOT / "scripts" / "plan_selection_experiment_v3.py"
+        result = subprocess.check_output(
+            [sys.executable, "-I", "-S", "-B", str(script), "--compare-baselines", str(DEFAULT_REPLAY)],
+            env={}, text=True,
+        )
+        comparison = json.loads(result)
+        for stats in comparison["eligible"].values():
+            self.assertEqual(stats["overall"]["trials"], 6)
+        for stats in comparison["paired"].values():
+            self.assertEqual(stats["overall"]["trials"], 4)
+        self.assertEqual(comparison["paired"]["model"]["overall"]["aligned"], 3)
+        self.assertEqual(comparison["eligible"]["brief_rule"]["by_context"]["time_critical"]["aligned"], 2)
+        self.assertEqual(comparison["eligible"]["shortest"]["by_context"]["safety_critical"]["aligned"], 0)
+
     def test_report_marks_alignment_unavailable_if_no_trials_were_scored(self):
         experiment = PlanSelectionExperimentV3(ExperimentConfigV3(
             complexity_levels=("simple",), repetitions=1,
