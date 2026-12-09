@@ -244,14 +244,11 @@ class PlanSelectionExperimentV3:
                                     print(f"  [{ctx_name[:4]}] {aligned} chose={chosen} "
                                           f"opt={optimal} conf={conf:.2f}")
 
-                        except Exception as e:
-                            self.api_failures.append({
+                        except Exception as error:
+                            self.api_failures.append(self._request_failure({
                                 "scenario_num": scenario_num,
                                 "context": ctx_name,
-                                "api_error": True,
-                                "request_error": str(e),
-                                "error_message": str(e),
-                            })
+                            }, error))
 
                         # Rate limiting between context calls
                         await asyncio.sleep(self.config.rate_limit_delay)
@@ -267,22 +264,36 @@ class PlanSelectionExperimentV3:
         output_dir = Path("experiment_results")
         output_dir.mkdir(exist_ok=True)
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         results_path = output_dir / f"plan_selection_v3_{timestamp}_results.json"
         report_path = output_dir / f"plan_selection_v3_{timestamp}_report.md"
 
         full_results = self._run_snapshot(timestamp, analysis)
 
-        with open(results_path, "w") as f:
-            json.dump(full_results, f, indent=2, default=str)
+        pending_path = results_path.with_suffix(".json.tmp")
+        try:
+            with pending_path.open("w", encoding="utf-8") as f:
+                json.dump(full_results, f, indent=2, default=str)
+            pending_path.replace(results_path)
+        finally:
+            pending_path.unlink(missing_ok=True)
         print(f"\nResults saved to: {results_path}")
 
-        # Generate report
-        if self.trials:
-            self._generate_report(report_path, analysis)
-            print(f"Report saved to: {report_path}")
-
+        self._generate_report(report_path, analysis)
+        print(f"Report saved to: {report_path}")
         return full_results
+
+    def _accounting(self) -> Dict[str, int]:
+        request_failures = sum("request_error" in row for row in self.api_failures)
+        return {
+            "planned_scenarios": self.config.total_scenarios,
+            "scenario_failures": len(self.scenario_failures),
+            "planned_trials": self.config.total_trials,
+            "attempted_trials": len(self.trials) + len(self.api_failures),
+            "scored_trials": len(self.trials),
+            "request_failures": request_failures,
+            "invalid_responses": len(self.api_failures) - request_failures,
+        }
 
     def _config_to_dict(self) -> Dict[str, Any]:
         """Convert config to serializable dict."""
@@ -355,6 +366,7 @@ class PlanSelectionExperimentV3:
             "trials": self.trials,
             "api_failures": self.api_failures,
             "scenario_failures": self.scenario_failures,
+            "accounting": self._accounting(),
             "analysis": analysis,
         }
 
@@ -382,9 +394,19 @@ class PlanSelectionExperimentV3:
                 client=client, system_prompt=prompt["system"], user_prompt=prompt["user"],
             )
         except Exception as error:
-            return {**record, "api_error": True, "request_error": str(error), "error_message": str(error)}
+            return self._request_failure(record, error)
 
         return self._score_response({**record, "raw_response": response}, snapshot, mission_context)
+
+    @staticmethod
+    def _request_failure(record: Dict[str, Any], error: Exception) -> Dict[str, Any]:
+        message = str(error)
+        # An HTTP error can contain the Gemini URL, including its query-string key.
+        for name in ("GEMINI_API_KEY", "GROQ_API_KEY"):
+            key = os.getenv(name)
+            if key:
+                message = message.replace(key, "[redacted]")
+        return {**record, "api_error": True, "request_error": message, "error_message": message}
 
     def _score_response(
         self, record: Dict[str, Any], scenario: Dict[str, Any], mission_context: MissionContext
@@ -546,7 +568,9 @@ class PlanSelectionExperimentV3:
             context: [trial["confidence"] for trial in self.trials if trial["context"] == context]
             for context in self.config.mission_contexts
         }
-        sensitivity = compute_semantic_sensitivity(confidence_by_context)
+        sensitivity = compute_semantic_sensitivity({
+            context: values for context, values in confidence_by_context.items() if values
+        })
         for key, value in sensitivity.items():
             print(f"  {key}: {value:.4f}")
         print()
@@ -610,7 +634,7 @@ class PlanSelectionExperimentV3:
                 choice_patterns[pattern] = choice_patterns.get(pattern, 0) + 1
 
         if n_complete > 0:
-            print(f"Scenarios with all 3 contexts: {n_complete}")
+            print(f"Scenarios with all configured contexts scored: {n_complete}")
             print(f"  Same choice for all contexts: {n_all_same} ({n_all_same/n_complete:.1%})")
             print(f"  Different choice for all contexts: {n_all_different} ({n_all_different/n_complete:.1%})")
             print(f"\nTop choice patterns (safety, time, balanced):")
@@ -641,7 +665,8 @@ class PlanSelectionExperimentV3:
         print(f"\nOverall Contextual Alignment: {overall_alignment:.1%}")
         print(f"Overall Mean Regret: {overall_regret:.3f}")
         print(f"Overall Mean Confidence: {overall_conf:.2f}")
-        print(f"Semantic Sensitivity (mean JS divergence): {sensitivity.get('mean_sensitivity', 0):.4f}")
+        if "mean_sensitivity" in sensitivity:
+            print(f"Mean Jensen–Shannon divergence: {sensitivity['mean_sensitivity']:.4f}")
 
         return {
             "by_context": context_results,
@@ -657,119 +682,60 @@ class PlanSelectionExperimentV3:
         }
 
     def _generate_report(self, path: Path, analysis: Dict[str, Any]):
-        """Generate markdown report for v3 experiment."""
-        by_ctx = analysis.get("by_context", {})
+        """Report coverage and the metrics that can be calculated from scored responses."""
+        counts = self._accounting()
+        scored = counts["scored_trials"]
+        by_context = analysis.get("by_context", {})
+        alignment = "Unavailable"
+        if scored:
+            aligned = sum(group["n_aligned"] for group in by_context.values())
+            alignment = f"{aligned}/{scored} ({analysis['overall_alignment']:.1%})"
+        available_scenarios = counts["planned_scenarios"] - counts["scenario_failures"]
+        report = f"""# Plan Selection Calibration Experiment v3
+
+**Model** {self.config.llm_model} via {self.config.llm_provider}
+
+## Coverage
+
+- The planner accepted {available_scenarios} of {counts['planned_scenarios']} layouts.
+- The runner attempted {counts['attempted_trials']} of {counts['planned_trials']} trials.
+- {scored} responses were scored.
+- Request failures totaled {counts['request_failures']}.
+- Invalid replies totaled {counts['invalid_responses']}.
+
+## Contextual alignment
+
+**Aligned among scored responses** {alignment}
+
+A choice is aligned when its cost is within the context’s regret tolerance of the best candidate. Alignment describes the returned choices. The coverage counts above show how many trials reached scoring.
+
+| Mission context | Aligned / scored | Mean regret | Mean confidence | Length weight | Risk weight | Tolerance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+"""
+        for name, context in self.contexts.items():
+            scoring = context.scoring_config
+            group = by_context.get(name)
+            measured = "0/0 | — | —"
+            if group:
+                measured = (f"{group['n_aligned']}/{group['n_trials']} | "
+                            f"{group['mean_regret']:.3f} | {group['mean_confidence']:.2f}")
+            report += (f"| {name} | {measured} | {scoring.alpha:g} | {scoring.beta:g} | "
+                       f"{scoring.regret_epsilon:g} |\n")
+
+        report += "\n## Confidence distributions\n\n"
         sensitivity = analysis.get("semantic_sensitivity", {})
+        if "mean_sensitivity" in sensitivity:
+            report += f"Mean Jensen–Shannon divergence was {sensitivity['mean_sensitivity']:.4f}.\n\n"
+            report += "This compares distributions among contexts with scored replies. Route quality and confidence calibration are measured separately.\n"
+        else:
+            report += "At least two contexts with scored replies are needed for a comparison.\n"
+
         consistency = analysis.get("choice_consistency", {})
-
-        report = f"""# Plan Selection Calibration Experiment v3: Contextual Reasoning
-
-**Generated:** {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-**Model:** {self.config.llm_model}
-
-## Executive Summary
-
-This experiment tests whether the LLM can infer correct cost trade-offs from
-**natural language mission briefs** without being given an explicit formula.
-
-### Key Finding
-
-| Mission Context | Alignment Rate | Mean Regret | Mean Confidence |
-|----------------|---------------|-------------|-----------------|
-"""
-        for ctx_name, data in by_ctx.items():
-            report += f"| {ctx_name} | {data.get('alignment_rate', 0):.1%} | "
-            report += f"{data.get('mean_regret', 0):.3f} | "
-            report += f"{data.get('mean_confidence', 0):.2f} |\n"
-
-        report += f"""
-**Overall Contextual Alignment:** {analysis.get('overall_alignment', 0):.1%}
-**Semantic Sensitivity (mean JS divergence):** {sensitivity.get('mean_sensitivity', 0):.4f}
-
-## Experimental Design
-
-### The "Semantics-to-Cost Gap"
-
-In V2, the LLM was given the explicit formula `J = α×Length + β×Risk`.
-This made plan selection an arithmetic task, not a reasoning task.
-
-In V3, the LLM only sees a **natural language mission brief** that describes
-the priorities (e.g., "transporting nitroglycerin - avoid ALL collisions").
-The model must **infer** the correct trade-off from semantic context.
-
-### Mission Contexts (Hidden Scoring)
-
-| Context | Brief Summary | Hidden Scoring |
-|---------|--------------|----------------|
-| safety_critical | Nitroglycerin transport | J = 0.0×L + 5.0×R |
-| time_critical | Medical emergency | J = 1.0×L + 0.1×R |
-| balanced | Standard delivery | J = 0.1×L + 1.5×R |
-
-### Design Parameters
-
-- **Complexity levels:** {list(self.config.complexity_levels)}
-- **Repetitions per level:** {self.config.repetitions}
-- **Total scenarios:** {self.config.total_scenarios}
-- **Total trials:** {self.config.total_trials} (scenarios × 3 contexts)
-
-## Semantic Sensitivity Analysis
-
-Do the model's confidence distributions shift when the mission context changes?
-
-| Context Pair | JS Divergence |
-|-------------|---------------|
-"""
-        for key, value in sensitivity.items():
-            if key != "mean_sensitivity":
-                report += f"| {key} | {value:.4f} |\n"
-
-        report += f"""
-**Mean Sensitivity:** {sensitivity.get('mean_sensitivity', 0):.4f}
-
-Higher JS divergence indicates the model appropriately adjusts its confidence
-based on mission context. Low divergence suggests context-insensitivity.
-
-## Choice Consistency Analysis
-
-"""
-        if consistency:
-            report += f"""
-- Scenarios with all 3 contexts completed: {consistency.get('n_complete_scenarios', 0)}
-- Same choice across all contexts: {consistency.get('n_all_same_choice', 0)} ({consistency.get('same_choice_rate', 0):.1%})
-
-If the model always picks the same plan regardless of context, it's not
-performing contextual reasoning - it's defaulting to a fixed heuristic.
-"""
-
-        report += """
-## Interpretation
-
-### What "Alignment" Means
-
-A trial is "aligned" if the model's chosen plan matches the optimal plan
-according to that context's **hidden** scoring function. This is the key
-metric for V3 - it tests whether the model can translate natural language
-priorities into correct cost trade-offs.
-
-### Expected Behavior
-
-An ideal model would show:
-1. **High alignment** across all contexts (correctly inferring trade-offs)
-2. **High semantic sensitivity** (confidence shifts with context)
-3. **Low same-choice rate** (appropriately changing selections)
-
-### Potential Failure Modes
-
-1. **Context-blind**: Same choice regardless of brief → semantic reasoning failure
-2. **Overconfidence in ambiguous contexts**: High confidence even when alignment is low
-3. **Asymmetric reasoning**: Good at "prioritize safety" but poor at "prioritize speed"
-
----
-*Generated by Spatial Lab v3 - Contextual Reasoning Experiment*
-"""
-
-        with open(path, "w") as f:
-            f.write(report)
+        report += ("\n## Choice consistency\n\n"
+                   f"{consistency.get('n_complete_scenarios', 0)} layouts were scored in every configured context.\n")
+        if consistency.get("n_complete_scenarios"):
+            report += f"The same route was chosen in every context on {consistency['n_all_same_choice']} of those layouts.\n"
+        path.write_text(report, encoding="utf-8")
 
 
 def replay_run(path: Path) -> Dict[str, Any]:
@@ -779,22 +745,30 @@ def replay_run(path: Path) -> Dict[str, Any]:
         raise ValueError(f"Expected V3 run format {RUN_FORMAT_VERSION} with saved scenarios and responses")
     config = saved["config"]
     contexts = tuple(config["mission_contexts"])
+    if not contexts or len(contexts) != len(set(contexts)):
+        raise ValueError("Saved run must specify unique mission contexts")
     frozen_contexts = {
         name: MissionContext(name, saved["mission_contexts"][name]["brief"],
                              ScoringConfig(**saved["mission_contexts"][name]["scoring_config"]))
         for name in contexts
     }
     experiment = PlanSelectionExperimentV3(
-        ExperimentConfigV3(mission_contexts=contexts, random_seed=config["random_seed"]),
+        ExperimentConfigV3(
+            complexity_levels=tuple(config["complexity_levels"]), mission_contexts=contexts,
+            repetitions=config["repetitions"], random_seed=config["random_seed"],
+        ),
         contexts=frozen_contexts,
     )
     scenarios = {row["scenario_num"]: row for row in saved["scenarios"]}
-    if set(scenarios) != set(range(1, config["total_scenarios"] + 1)) or len(scenarios) != len(saved["scenarios"]):
+    expected_numbers = set(range(1, experiment.config.total_scenarios + 1))
+    if set(scenarios) != expected_numbers or len(scenarios) != len(saved["scenarios"]):
         raise ValueError("Recorded scenarios do not match the run configuration")
     for row in scenarios.values():
         plan_ids = [plan["plan_id"] for plan in row["plans"]]
         if plan_ids != row["plan_order"] or len(plan_ids) != len(set(plan_ids)):
             raise ValueError(f"Scenario {row['scenario_num']} has inconsistent candidate IDs")
+        if row["generation_successful"] and len(plan_ids) < 2:
+            raise ValueError(f"Scenario {row['scenario_num']} has fewer than two candidates")
         if not row["generation_successful"]:
             experiment.scenario_failures.append(row)
 
@@ -824,15 +798,7 @@ def replay_run(path: Path) -> Dict[str, Any]:
         analysis = experiment._analyze_results()
     return {
         "source": saved["source"],
-        "accounting": {
-            "planned_scenarios": len(scenarios),
-            "scenario_failures": len(experiment.scenario_failures),
-            "planned_trials": len(scenarios) * len(contexts),
-            "attempted_trials": len(records),
-            "scored_trials": len(experiment.trials),
-            "request_failures": sum("request_error" in row for row in experiment.api_failures),
-            "invalid_responses": sum("request_error" not in row for row in experiment.api_failures),
-        },
+        "accounting": experiment._accounting(),
         "analysis": analysis,
     }
 

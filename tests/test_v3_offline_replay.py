@@ -82,6 +82,20 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             with self.assertRaisesRegex(ValueError, "missing 1 trial records"):
                 replay_run(path)
 
+    def test_replay_compares_only_contexts_with_scored_responses(self):
+        fixture = json.loads(DEFAULT_REPLAY.read_text())
+        for trial in fixture["trials"]:
+            if trial["context"] == "time_critical":
+                trial["raw_response"] = "malformed response"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.json"
+            path.write_text(json.dumps(fixture))
+            replay = replay_run(path)
+        self.assertEqual(replay["accounting"]["invalid_responses"], 2)
+        self.assertEqual(set(replay["analysis"]["semantic_sensitivity"]), {
+            "safety_critical_vs_balanced", "mean_sensitivity",
+        })
+
     def test_live_runner_saves_replayable_records_with_a_stub_client(self):
         class FakeClient:
             def __init__(self, config):
@@ -95,23 +109,54 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
             async def spatial_reasoning_completion(self, prompt, system_prompt):
                 self.prompts.append((system_prompt, prompt))
-                return '{"chosen_plan": "A", "confidence": 0.7}'
+                if "MEDICAL EMERGENCY" in prompt:
+                    raise RuntimeError("Request failed at https://example.invalid/?key=stub-secret")
+                completion = "malformed response" if "STANDARD DELIVERY" in prompt else (
+                    '{"chosen_plan": "A", "confidence": 0.7}'
+                )
+                return {"candidates": [{"content": {"parts": [{"text": completion}]}}]}
 
         provider = types.ModuleType("spatial_lab.llm")
         provider.GeminiAPIConfig = dict
         provider.GeminiAPIClient = FakeClient
         experiment = PlanSelectionExperimentV3(ExperimentConfigV3(
-            complexity_levels=("simple",), repetitions=1, rate_limit_delay=0,
+            complexity_levels=("simple",), repetitions=1, rate_limit_delay=0, max_retries=0,
         ))
         with tempfile.TemporaryDirectory() as directory, chdir(directory), \
                 patch.dict(sys.modules, {"spatial_lab.llm": provider}), \
-                patch.dict("os.environ", {"GEMINI_API_KEY": "stub"}), redirect_stdout(io.StringIO()):
+                patch.dict("os.environ", {"GEMINI_API_KEY": "stub-secret"}), redirect_stdout(io.StringIO()):
             live = asyncio.run(experiment.run())
             saved, = Path("experiment_results").glob("*_results.json")
             self.assertEqual(len(live["scenarios"]), 1)
-            self.assertEqual(len(live["trials"]), 3)
-            self.assertTrue(all(t["raw_response"] and t["prompt"]["system"] for t in live["trials"]))
-            self.assertEqual(live["analysis"], replay_run(saved)["analysis"])
+            self.assertEqual(len(live["trials"]), 1)
+            self.assertTrue(live["trials"][0]["raw_response"] and live["trials"][0]["prompt"]["system"])
+            self.assertNotIn("stub-secret", saved.read_text())
+            self.assertIn("key=[redacted]", saved.read_text())
+            self.assertEqual(live["accounting"]["request_failures"], 1)
+            self.assertEqual(live["accounting"]["invalid_responses"], 1)
+            replay = replay_run(saved)
+            self.assertEqual(live["analysis"], replay["analysis"])
+            self.assertEqual(live["accounting"], replay["accounting"])
+            self.assertFalse(list(Path("experiment_results").glob("*.tmp")))
+            report, = Path("experiment_results").glob("*_report.md")
+            body = report.read_text()
+            self.assertIn("attempted 3 of 3 trials", body)
+            self.assertIn("Request failures totaled 1", body)
+            self.assertIn("Invalid replies totaled 1", body)
+            self.assertIn("| time_critical | 0/0 |", body)
+            self.assertIn("At least two contexts with scored replies", body)
+
+    def test_report_marks_alignment_unavailable_if_no_trials_were_scored(self):
+        experiment = PlanSelectionExperimentV3(ExperimentConfigV3(
+            complexity_levels=("simple",), repetitions=1,
+        ))
+        experiment.scenario_failures.append({"scenario_num": 1})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.md"
+            experiment._generate_report(path, experiment._analyze_results())
+            body = path.read_text()
+        self.assertIn("attempted 0 of 3 trials", body)
+        self.assertIn("**Aligned among scored responses** Unavailable", body)
 
 
 if __name__ == "__main__":

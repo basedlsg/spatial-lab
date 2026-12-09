@@ -24,7 +24,7 @@ Nine trials were planned. Six were attempted in the fixture, four were scored, o
 
 ## Replay a future run
 
-The live V3 runner saves its configuration, source revision when available, scenario seeds and geometry, prompts, raw responses, failures and metrics in its timestamped `_results.json` file. Pass that file to the same command to recompute the analysis offline.
+The live V3 runner saves its configuration, source revision when available, scenario seeds and geometry, prompts, raw responses, failures and metrics in its timestamped `_results.json` file. The completed JSON is saved before the Markdown report. The report shows planned, attempted and scored trials, with request failures and invalid responses counted separately. Confidence distributions are compared only across contexts with scored replies. Pass the JSON to the same command to recompute the analysis offline.
 
 ```bash
 python3 scripts/plan_selection_experiment_v3.py --replay path/to/plan_selection_v3_RUN_results.json
